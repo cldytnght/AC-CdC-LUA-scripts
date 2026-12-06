@@ -1,12 +1,13 @@
-ac.debug("!version", "trackLimits v3.2")
+ac.debug("!version", "trackLimits v3.4")
 
 --==============================================================================
 -- Settings
 --==============================================================================
 local WARNINGS_FIRST_PENALTY = 5    -- warnings needed for the first time penalty
 local WARNINGS_NEXT_PENALTY  = 2    -- warnings needed for every penalty after that
-local PENALTY_SECONDS        = 10   -- seconds added per penalty
+local PENALTY_SECONDS        = 5   -- seconds added per penalty
 local WHEELS_OUT_LIMIT       = 4    -- wheels outside needed to count as off-track
+local SLOW_SPEED_KMH         = 40   -- going below this speed while off-track = no warning
 
 -- HUD
 local HUD_TOP    = 40     -- default distance from the top of the screen
@@ -25,6 +26,7 @@ local penaltySeconds = 0
 local penaltyCount   = 0
 local isOffTrack     = false
 local finished       = false
+local excursionSlow  = false   -- dropped below SLOW_SPEED_KMH during this off-track
 
 -- warnings needed for the next penalty: 5 for the first, 2 for all the others
 local function currentLimit()
@@ -52,6 +54,7 @@ local function resetState()
     penaltySeconds = 0
     penaltyCount   = 0
     isOffTrack     = false
+    excursionSlow  = false
     finished       = false
     notif.age      = 999
 end
@@ -82,6 +85,37 @@ end
 --==============================================================================
 -- Logic
 --==============================================================================
+local function addWarning()
+    warnings = warnings + 1
+    totalWarnings = totalWarnings + 1
+    ac.log("Track limits warning " .. warnings)
+
+    if warnings >= currentLimit() then
+        warnings = 0
+        penaltyCount = penaltyCount + 1
+        penaltySeconds = penaltySeconds + PENALTY_SECONDS
+        announce("[TRACK LIMITS] " .. car:driverName() .. " +" .. PENALTY_SECONDS ..
+                 "s time penalty (total: +" .. penaltySeconds .. "s)")
+        notify("penalty", "!", "Time penalty", "+" .. PENALTY_SECONDS .. "s")
+    else
+        notify("warning", tostring(warnings), "Warning", warnings .. "/" .. currentLimit())
+    end
+end
+
+-- Ends the current off-track excursion (if any) and decides the warning:
+-- no warning only if the driver dropped below SLOW_SPEED_KMH at some point during it
+local function resolveExcursion()
+    if not isOffTrack then return end
+    isOffTrack = false
+    if excursionSlow then
+        ac.log("Off-track below " .. SLOW_SPEED_KMH .. " km/h: no warning")
+        notify("excused", "-", "No warning", "< " .. SLOW_SPEED_KMH .. " km/h")
+    else
+        addWarning()
+    end
+    excursionSlow = false
+end
+
 function script.update(dt)
     notif.age = notif.age + dt
 
@@ -92,39 +126,37 @@ function script.update(dt)
 
     if not finished and hasFinished() then
         finished = true
+        resolveExcursion()   -- off-track at the flag: decide the warning first
         if penaltySeconds > 0 then
             announce("[TRACK LIMITS] " .. car:driverName() .. " final penalty: +" .. penaltySeconds .. "s")
         end
     end
 
-    -- Nothing counts before the start, after the finish, or in the pitlane
+    -- Nothing new counts before the start, after the finish, or in the pitlane.
+    -- An excursion still open when the car enters the pitlane is decided right now.
     if finished or sim.timeToSessionStart > 0 or car.isInPitlane then
-        isOffTrack = false
+        resolveExcursion()
         return
     end
 
     local wheelsOut = car.wheelsOutside
 
+    -- Leaving the track with all wheels starts an off-track excursion
     if wheelsOut >= WHEELS_OUT_LIMIT and not isOffTrack then
-        -- New off-track: exactly one warning
         isOffTrack = true
-        warnings = warnings + 1
-        totalWarnings = totalWarnings + 1
-        ac.log("Track limits warning " .. warnings)
+        excursionSlow = false
+    end
 
-        if warnings >= currentLimit() then
-            warnings = 0
-            penaltyCount = penaltyCount + 1
-            penaltySeconds = penaltySeconds + PENALTY_SECONDS
-            announce("[TRACK LIMITS] " .. car:driverName() .. " +" .. PENALTY_SECONDS ..
-                     "s time penalty (total: +" .. penaltySeconds .. "s)")
-            notify("penalty", "!", "Time penalty", "+" .. PENALTY_SECONDS .. "s")
-        else
-            notify("warning", tostring(warnings), "Warning", warnings .. "/" .. currentLimit())
+    if isOffTrack then
+        -- Even a brief moment under the speed threshold excuses the whole excursion
+        if car.speedKmh < SLOW_SPEED_KMH then
+            excursionSlow = true
         end
-    elseif wheelsOut == 0 then
-        -- Fully back on track: re-arm
-        isOffTrack = false
+
+        -- Fully back on track: the excursion ends and the warning is decided
+        if wheelsOut == 0 then
+            resolveExcursion()
+        end
     end
 end
 
@@ -247,7 +279,9 @@ local function drawHud(ox, oy)
         ui.drawRectFilled(vec2(nx, ny + NOTIF_H / 2), vec2(nx + NOTIF_W, ny + NOTIF_H), COLORS.LIGHT_BG)
 
         -- colored gradient on the right of the lower half
-        local tint  = notif.kind == "penalty" and COLORS.RED or COLORS.ORANGE
+        local tint  = COLORS.ORANGE
+        if notif.kind == "penalty" then tint = COLORS.RED
+        elseif notif.kind == "excused" then tint = COLORS.GREEN end
         local clear = rgbm(tint.r, tint.g, tint.b, 0)
         local solid = rgbm(tint.r, tint.g, tint.b, 0.55)
         local gA = vec2(nx + NOTIF_W * 0.4, ny + NOTIF_H / 2)
